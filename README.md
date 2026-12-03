@@ -1,83 +1,74 @@
 # Job Agent
 
-An AI-style job search agent that runs on your PC and works in any browser, phone or desktop.
+Upload your CV, find **UK and remote jobs** that fit it, and get a **tailored CV and cover letter in seconds**. Anyone can use it: no account, and the server never stores a CV.
 
-| Feature | What it does |
+| Step | What happens |
 |---|---|
-| **Search like a chat** | Type any role ("graduate AI engineer", "data analyst") or tap a quick chip. The agent shows each step live as it searches. |
-| **Company careers pages only** | 12 Google searches (via Apify) across Workday, Greenhouse, Lever, SmartRecruiters, Ashby, Workable, Oracle, Taleo, Avature and company sites. LinkedIn, Indeed, Glassdoor and other job boards are removed. |
-| **Filters** | Posted: **Yesterday / 3 days / Week / Any time**. Location: any city, "UK" or "Remote". Results: 25 / 50 / 100. |
-| **High / Medium / Low chance** | Every job gets a 0–100 match score from your skills, graduate vs senior level, years of experience asked, missing skills, visa wording and closed listings. |
-| **Tailored CV + cover letter** | One click: reads the full job page (Apify), re-scores, then builds a CV and cover letter as PDF + HTML. It reorders **your real CV content** for each job and never invents experience. Missing skills are acknowledged honestly in the letter. |
-| **Daily 50** | Runs your saved searches, picks up to 50 **new** jobs above your minimum chance and prepares a CV + cover letter pack for each. Can run automatically every morning. |
-| **Tracker** | Ready to apply → Applied → Interview → Offer / Rejected, with links to each CV, cover letter and careers page. |
-| **Install as an app** | Works as a website and installs as an app (PWA) on PC. On a phone it runs in the browser over home Wi-Fi. |
+| **1. Add your CV** | Drop a PDF, Word (.docx) or text file, or paste the text. Claude reads it once and builds a profile: skills, experience, years, and suggested roles to search. The profile is kept in **your browser only**. |
+| **2. Search** | Type a role, pick a place (UK, a city, or Remote) and whether to include remote jobs. About ten sources are searched at once and results appear as each one answers, usually in 1 to 3 seconds. |
+| **3. Match score** | Every job gets a High / Medium / Low match from your skills, title, seniority and the experience asked for. It is worked out **in your browser**, so your CV is not sent with searches. |
+| **4. Tailor** | One click writes a tailored CV and cover letter, streamed live. It only uses facts from your CV and never invents experience. Print or save as PDF from the browser, or copy the text. |
 
-> **Why it doesn't press "Submit" for you:** company careers sites need your own account, legal declarations (right to work, criminal record, data consent), CAPTCHAs and screening answers that only you can give. The agent does the slow part, finding jobs and tailoring documents. You review each pack and submit it yourself, which takes about 2–5 minutes per job.
+It does not press "Apply" for you. You review the CV and letter and apply on the company's own page.
 
-## Start it (Windows)
+## Run it
 
-1. Install Node.js 18+ from nodejs.org if you don't have it. Nothing else to install.
-2. Copy `.env.example` to `.env` and paste your Apify token (console.apify.com → Settings → API & Integrations).
-3. Double-click **`start.bat`**. The app opens at http://localhost:5178.
+1. Install Node.js 18 or newer.
+2. Copy `.env.example` to `.env` and add your keys (see below).
+3. Double-click `start.bat`, or run `npm start`, then open http://localhost:5178.
 
-Without a token, the saved list of 50 jobs and CV tailoring still work. Tailoring then uses the search snippet instead of the full job page.
+No `npm install` is needed: there are no dependencies.
 
-### On your phone
-1. Double-click **`start-phone.bat`**. It prints an address like `http://192.168.1.20:5178`.
-2. Open that address on your phone (same Wi-Fi). Use the browser's **Add to Home Screen** for an app icon.
-3. Set `APP_PIN=1234` (your own PIN) in `.env` so nobody else on the Wi-Fi can use it.
+### Keys
 
-Phones can only fully *install* web apps served over HTTPS. To use it away from home, host it online (e.g. Render or Railway) or use a secure tunnel.
+| Key | Needed for | Cost |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | Reading CVs and tailoring (console.anthropic.com) | Pay as you go |
+| `ADZUNA_APP_ID` + `ADZUNA_APP_KEY` | UK job boards (developer.adzuna.com) | Free |
+| `REED_API_KEY` | More UK jobs (reed.co.uk/developers) | Free |
 
-### On your PC as an app
-Open http://localhost:5178 in Edge or Chrome → install icon in the address bar (or ⋮ → *Install Job Agent*).
+Remote jobs (Remotive, RemoteOK) and company career boards (Greenhouse, Lever, Ashby) need no key. Without the Anthropic key, search still works and upload and tailoring switch off.
 
-## Host it online (Render, free) so it works on your phone anywhere
+## Put it online for anyone
 
-What's already set up in this repo:
-- `Dockerfile`: the app plus Chromium, so PDFs work on the server
-- `render.yaml`: a free Render web service
-- `.github/workflows/daily.yml`: wakes the app every morning and runs the Daily 50
+The repo includes a `Dockerfile` and `render.yaml`. On render.com choose **New, then Blueprint**, pick the repo, and paste your keys when asked. The app then runs for anyone with the link.
 
-How the free plan's limits are handled:
-- **Sleeps after 15 minutes idle:** the first visit takes about 1 minute to wake.
-- **Disk wiped on restart:** your tracker, settings and CV edits are saved in your Apify account (key-value store `job-agent-data`). Documents are rebuilt automatically when you open them.
-- **Login:** the app will not start online without `APP_PIN`. Five wrong PINs lock that device out for 15 minutes. Logins last 30 days.
+Because every upload and tailor is a paid AI call, public use is limited. Defaults: 8 CV uploads, 40 tailors and 150 searches per visitor per hour, and 2,000 AI calls per day for the whole site. Change them with `LIMIT_*` and `AI_DAILY_LIMIT` in `.env`, and set the daily limit to a number you are happy to pay for.
 
-Steps:
-1. Push this folder to GitHub. The repo can be public: your real CV (`data/profile.json`) is git-ignored, and only an anonymous `data/profile.example.json` is published.
-2. Send your CV to your private Apify storage, where the hosted app reads it: put `APIFY_TOKEN` in `.env`, then run `npm run upload-profile`. Run it again whenever you edit `data/profile.json`, or edit your CV in the app's **My CV** tab instead.
-3. On render.com: **New → Blueprint**, then pick the repo. When asked, enter:
-   - `APIFY_TOKEN`: your Apify token
-   - `APP_PIN`: a PIN only you know (4+ characters)
-4. Wait for the first deploy (about 5 minutes). Your link looks like `https://job-agent-xxxx.onrender.com`.
-5. Daily 50 every morning:
-   1. In GitHub → repo **Settings → Secrets and variables → Actions**, add `APP_URL` (your Render link) and `CRON_SECRET` (copy it from Render → job-agent → Environment).
-   2. In the app, tick **Run automatically every day** in the Daily 50 tab.
-6. On your phone, open the link → browser menu → **Add to Home Screen / Install app**.
+## Why it is fast
 
-## Daily 50 schedule
-Daily 50 tab → tick **Run automatically every day** and choose the hour. It runs once a day after that hour while the app is open. Leave `start.bat` running, or add it to Windows Task Scheduler at login.
+- **Parallel sources.** All sources are called at once and each result list is shown the moment it arrives, so you never wait for the slowest one.
+- **Cached feeds.** Remote feeds are cached for 3 hours and company boards for 30 minutes, so a repeat search takes tens of milliseconds.
+- **Scoring in the browser.** Matching needs no server round trip.
+- **Streaming tailoring.** The CV and cover letter are written in parallel and the first words show in about a second. Claude Haiku is the default model; set `TAILOR_MODEL=claude-sonnet-5-5` for better writing at lower speed.
+- **Prompt caching.** Your profile goes first in each request and is marked for caching, so tailoring many jobs with one CV re-reads it cheaply.
+- **Full advert only when needed.** If a listing has a short snippet, the full text is fetched from the board before writing.
 
-**Cost:** each search query is 12 Google searches on Apify, and each prepared job adds one page fetch. With 3 saved searches and 50 jobs per day, that is about 36 searches + 50 fetches a day. Check prices on the Apify Store pages for `apify/web-search` and `apify/web-fetch`. Lower "Jobs per day" if you need to.
+## Privacy
 
-## Your CV data
-`data/profile.json` (or the **My CV** tab) holds your CV content, the skills the agent matches, and the skills it flags as gaps. Edit it once and every future CV uses it. Generated documents are saved in `data/applications/<date>/<company>/`.
+- The CV profile is stored in your browser's `localStorage`. **Remove** on the CV card deletes it.
+- The server stores nothing: no accounts, no uploads, no logs of CV content. It only keeps short-lived in-memory rate-limit counters.
+- Your CV text goes to Anthropic's API when it is read and when a job is tailored. Job searches send only the role, place and date filter.
+
+## Job sources
+
+Adzuna and Reed (UK), Remotive and [RemoteOK](https://remoteok.com) (remote, with credit), and the public career boards of the companies listed in `lib/boards.json` (Greenhouse, Lever, Ashby). To add a company, add its board name there. Match scores are estimates, not a prediction of being hired.
 
 ## Tests
+
 ```bash
 npm test
 ```
-20 automated tests: scoring, job-board filtering, date filters, tailoring (escaping, no invented content), the full HTTP API with a fake Apify, PDF generation, the daily run and PIN protection.
+
+32 automated tests with fake job sources and a fake Claude (no network, no key): scoring, location and remote rules, caching, DOCX reading, upload limits, streaming, prompt safety, the full HTTP API and the rate limits.
 
 ## Files
-- `server.js`: web server and API
-- `lib/search.js`: Google queries and careers-page filtering
-- `lib/score.js`: High / Medium / Low chance
-- `lib/tailor.js`: CV and cover letter builder
-- `lib/pipeline.js`: tailoring and the Daily 50 run
-- `lib/pdf.js`: PDF output through Edge or Chrome
-- `lib/apify.js`: Apify web-search and web-fetch client
-- `public/`: the app (HTML/CSS/JS, PWA manifest, service worker, icons)
-- `data/`: profile, saved jobs, settings, tracker, generated documents
+
+- `server.js`: web server, rate limits, API
+- `lib/sources.js`: Adzuna, Reed, Remotive, RemoteOK and company boards, run in parallel
+- `lib/boards.json`: company boards to search
+- `lib/cv.js`: CV upload (PDF, DOCX, text) to a profile
+- `lib/claude.js`: small Claude API client (structured answer and streaming)
+- `lib/tailor.js`: the CV and cover letter prompts
+- `public/match.js`: match scoring, shared by browser and tests
+- `public/`: the app (HTML, CSS, JS, PWA manifest, service worker, icons)

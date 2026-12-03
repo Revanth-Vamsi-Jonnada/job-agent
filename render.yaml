@@ -8,11 +8,15 @@ services:
     healthCheckPath: /healthz
     autoDeploy: true
     envVars:
-      - key: APIFY_TOKEN
-        sync: false        # you paste it in the Render dashboard
-      - key: APP_PIN
-        sync: false        # your login PIN (4+ characters)
-      - key: CRON_SECRET
-        generateValue: true # random secret used by the daily GitHub Action
+      - key: ANTHROPIC_API_KEY
+        sync: false        # you paste these in the Render dashboard; they are never stored in the repo
+      - key: ADZUNA_APP_ID
+        sync: false
+      - key: ADZUNA_APP_KEY
+        sync: false
+      - key: REED_API_KEY
+        sync: false
+      - key: AI_DAILY_LIMIT
+        value: "2000"      # whole-site AI calls per day: lower it to cap your bill
       - key: TZ
         value: Europe/London

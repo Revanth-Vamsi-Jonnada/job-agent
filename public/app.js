@@ -1,357 +1,312 @@
-/* Job Agent front-end (no framework). All job data is inserted with textContent. */
+/* Job Agent v3 front-end (no framework). Job and CV text is only ever inserted as text, never as HTML.
+   The CV profile lives in this browser's localStorage; the server keeps nothing. */
 (() => {
 const $ = s => document.querySelector(s);
-const $$ = s => [...document.querySelectorAll(s)];
-const ls = {
-  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+const el = (tag, props = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') n.className = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) n.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) n.append(kid.nodeType ? kid : document.createTextNode(kid));
+  return n;
+};
+const store = {
+  get: (k, d) => { try { return JSON.parse(localStorage.getItem('ja3.' + k)) ?? d; } catch { return d; } },
+  set: (k, v) => { try { localStorage.setItem('ja3.' + k, JSON.stringify(v)); } catch { /* storage full or blocked */ } },
+  del: k => localStorage.removeItem('ja3.' + k),
+};
+const MAX_FILE = 5 * 1024 * 1024;
+
+let status = { ai: false, sources: [] };
+let profile = store.get('profile', null);
+let prefs = { location: 'UK', remote: true, posted: '30d', ...store.get('prefs', {}) };
+let saved = store.get('saved', {});
+let jobs = new Map();
+let view = { chance: '', text: '', savedOnly: false };
+let lastQuery = '';
+let searching = null;
+let sheet = null;
+const tailored = new Map(); // finished CV + letter per job, so reopening is instant
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 3500);
+}
+
+// Reads a server-sent-event stream from fetch, so errors (such as rate limits) can show their message.
+async function sse(url, { method = 'GET', body, signal, on }) {
+  const res = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body && JSON.stringify(body), signal });
+  if (!res.ok) {
+    let msg = `Something went wrong (${res.status}).`;
+    try { msg = (await res.json()).error || msg; } catch { /* keep the generic message */ }
+    throw new Error(msg);
+  }
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let end;
+    while ((end = buf.indexOf('\n\n')) >= 0) {
+      const block = buf.slice(0, end); buf = buf.slice(end + 2);
+      let ev = 'message', data = '';
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) ev = line.slice(6).trim();
+        else if (line.startsWith('data:')) data += line.slice(5).trim();
+      }
+      if (data) on(ev, JSON.parse(data));
+    }
+  }
+}
+
+// ---------- CV ----------
+function setCvStatus(msg, isError = false, busy = false) {
+  const s = $('#cvStatus');
+  s.className = 'status' + (isError ? ' err' : '');
+  s.replaceChildren(busy ? el('span', { class: 'spinner' }) : '', msg ? ' ' + msg : '');
+}
+
+function renderCv() {
+  $('#cvEmpty').hidden = Boolean(profile);
+  $('#cvReady').hidden = !profile;
+  if (!profile) return;
+  $('#cvName').textContent = profile.name || 'Your CV';
+  $('#cvMeta').textContent = [profile.headline, `${(profile.skills || []).length} skills`, profile.yearsExperience ? `${profile.yearsExperience} yrs experience` : ''].filter(Boolean).join(' · ');
+  $('#roleChips').replaceChildren(...(profile.targetRoles || []).map(r => el('button', { class: 'chip', type: 'button', onclick: () => { $('#q').value = r; search(r); } }, r)));
+}
+
+function rescore() {
+  for (const j of jobs.values()) j.m = score(j);
+  render();
+}
+
+async function sendCv(payload) {
+  if (!status.ai) return setCvStatus('Reading CVs is switched off on this server (no AI key set).', true);
+  setCvStatus('Reading your CV, about 10 seconds…', false, true);
+  try {
+    const res = await fetch('/api/cv/parse', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(d.error || 'Could not read that CV.');
+    profile = d.profile; store.set('profile', profile);
+    setCvStatus(''); renderCv(); rescore();
+    if (!$('#q').value && profile.targetRoles && profile.targetRoles[0]) $('#q').value = profile.targetRoles[0];
+    toast('CV ready. Pick a role below and search.');
+  } catch (e) { setCvStatus(e.message, true); }
+}
+
+function sendFile(file) {
+  if (!file) return;
+  if (file.size > MAX_FILE) return setCvStatus('That file is over 5 MB.', true);
+  const r = new FileReader();
+  r.onload = () => sendCv({ filename: file.name, mime: file.type, data: String(r.result).split(',')[1] });
+  r.onerror = () => setCvStatus('Could not read that file.', true);
+  r.readAsDataURL(file);
+}
+
+// ---------- results ----------
+const score = job => (profile ? JobMatch.scoreJob(job, profile, { query: lastQuery }) : null);
+const ago = d => {
+  if (!d) return '';
+  const n = Math.round((Date.now() - new Date(d + 'T12:00:00').getTime()) / 864e5);
+  return n <= 0 ? 'today' : n === 1 ? 'yesterday' : n < 31 ? `${n} days ago` : d;
 };
 
-function el(tag, attrs = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === 'class') e.className = v;
-    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
-    else if (k === 'style') e.style.cssText = v;
-    else e.setAttribute(k, v === true ? '' : v);
-  }
-  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
-  return e;
-}
-const safeUrl = u => { try { const x = new URL(u, location.href); return /^https?:$/.test(x.protocol) ? x.href : '#'; } catch { return '#'; } };
-// Documents and the search stream use the login cookie, so links need no extra token.
-const withPin = u => u;
-
-// PIN login screen (shown when the hosted app answers 401).
-let loginWait = null;
-function login() {
-  if (loginWait) return loginWait;
-  loginWait = new Promise(resolve => {
-    const box = $('#login'); box.hidden = false;
-    const input = $('#pinInput'); const msg = $('#loginMsg'); input.value = ''; msg.textContent = '';
-    setTimeout(() => input.focus(), 50);
-    $('#loginForm').onsubmit = async e => {
-      e.preventDefault();
-      const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: input.value }) });
-      const d = await r.json().catch(() => ({}));
-      if (r.ok) { box.hidden = true; loginWait = null; resolve(); }
-      else { msg.textContent = d.error || 'Wrong PIN'; input.select(); }
-    };
-  });
-  return loginWait;
+function drawSources(state) {
+  $('#srcs').replaceChildren(...[...state].map(([name, s]) => el('span', { class: 'srcchip ' + s.s, title: s.error || '' },
+    s.s === 'pending' ? el('span', { class: 'spinner sm' }) : s.s === 'err' ? '! ' : '✓ ', name, s.n != null ? ` ${s.n}` : '')));
 }
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) } });
-  if (res.status === 401) { await login(); return api(path, opts); }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || res.statusText);
-  return data;
-}
+let paintQueued = false;
+function schedule() { if (!paintQueued) { paintQueued = true; requestAnimationFrame(() => { paintQueued = false; render(); }); } }
 
-let toastTimer;
-function toast(msg) {
-  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
-}
-
-/* ---------- navigation ---------- */
-function show(view) {
-  $$('.nav button').forEach(b => b.classList.toggle('active', b.dataset.view === view));
-  $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + view));
-  ls.set('view', view);
-  if (view === 'tracker') loadTracker();
-  if (view === 'daily') { loadSettings(); pollDaily(); }
-  if (view === 'profile') loadProfile();
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-}
-$$('.nav button').forEach(b => b.addEventListener('click', () => show(b.dataset.view)));
-
-/* ---------- status ---------- */
-let status = {};
-async function loadStatus() {
-  try {
-    status = await api('/api/status');
-    if (status.name) $('#greet').textContent = `Hi ${status.name}! What job should I hunt for today?`;
-    const c = $('#conn'); c.replaceChildren(
-      el('div', {}, el('span', { class: 'dot' + (status.hasToken ? ' ok' : '') }), status.hasToken ? 'Apify connected' : 'Apify token missing'),
-      el('div', {}, el('span', { class: 'dot' + (status.pdfEngine ? ' ok' : '') }), status.pdfEngine ? 'PDF engine ready' : 'PDF: HTML only'),
-    );
-    if (status.exampleProfile) {
-      const warn = el('div', { class: 'panel', style: 'border-color:var(--med)' },
-        el('strong', {}, 'Using the example CV. '),
-        'Tailored CVs will contain placeholder text until you add yours: run "npm run upload-profile" on your PC, or paste your profile in the My CV tab.');
-      if (!$('#exampleWarn')) { warn.id = 'exampleWarn'; $('#view-agent').prepend(warn); }
-    } else if ($('#exampleWarn')) $('#exampleWarn').remove();
-    const ready = (status.counts || {})['Ready to apply'] || 0;
-    const b = $('#trackerBadge'); b.hidden = !ready; b.textContent = ready;
-  } catch (e) { toast(e.message); }
-}
-
-/* ---------- search (agent) ---------- */
-const QUICK = ['Graduate data scientist', 'Graduate AI engineer', 'Graduate data analyst', 'Junior machine learning engineer', 'Data science graduate scheme 2027', 'AI graduate programme'];
-$('#quick').append(...QUICK.map(q => el('button', { class: 'chip', type: 'button', onclick: () => { $('#q').value = q; startSearch(); } }, q)));
-
-let posted = ls.get('posted', '7d');
-function setSeg(box, v) { $$(box + ' button').forEach(b => b.classList.toggle('on', b.dataset.v === v)); }
-setSeg('#posted', posted);
-$$('#posted button').forEach(b => b.addEventListener('click', () => { posted = b.dataset.v; ls.set('posted', posted); setSeg('#posted', posted); }));
-$('#loc').value = ls.get('loc', 'UK');
-$('#loc').addEventListener('change', () => ls.set('loc', $('#loc').value));
-
-let results = []; let chance = ''; let resultMode = 'saved';
-$$('#chanceFilter button').forEach(b => b.addEventListener('click', () => { chance = b.dataset.v; setSeg('#chanceFilter', chance); renderCards(); }));
-$('#filter').addEventListener('input', renderCards);
-
-let es = null;
-async function startSearch() {
-  const q = $('#q').value.trim();
-  if (!q) { $('#q').focus(); return; }
-  try { await api('/api/status'); } catch {} // makes sure we are logged in before opening the stream
-  if (es) es.close();
-  const loc = $('#loc').value.trim();
-  const params = new URLSearchParams({ q, location: loc, posted, limit: $('#limit').value });
-  const log = $('#agentlog'); log.hidden = false; log.classList.remove('done');
-  $('#agentTitle').textContent = `Searching for “${q}”${loc ? ' in ' + loc : ''}…`;
-  $('#agentSteps').replaceChildren(); $('#agentBar').style.width = '3%'; $('#agentCount').textContent = '';
-  $('#goBtn').disabled = true;
-  es = new EventSource(withPin('/api/search/stream?' + params));
-  let found = 0;
-  es.addEventListener('progress', ev => {
-    const p = JSON.parse(ev.data);
-    if (p.label && p.done) { found += p.found || 0; $('#agentSteps').append(el('li', { class: p.error ? 'err' : '' }, p.error ? `${p.label}: failed (${p.error.slice(0, 80)})` : `${p.label}: ${p.found} results`)); }
-    else if (p.label) $('#agentSteps').append(el('li', {}, p.label));
-    $('#agentBar').style.width = Math.max(3, Math.round((p.done / p.total) * 100)) + '%';
-    $('#agentCount').textContent = p.done ? `${p.done}/${p.total} searches · ${found} raw results` : '';
-  });
-  es.addEventListener('done', ev => {
-    const d = JSON.parse(ev.data); es.close(); es = null;
-    results = d.jobs; resultMode = 'live';
-    log.classList.add('done');
-    $('#agentTitle').textContent = `Found ${d.jobs.length} careers-page jobs for “${q}”`;
-    $('#agentSteps').append(el('li', {}, `Removed job boards and duplicates, rated each job against your CV`));
-    $('#agentBar').style.width = '100%';
-    $('#goBtn').disabled = false;
-    chance = ''; setSeg('#chanceFilter', '');
-    renderCards();
-    ls.set('lastResults', { q, jobs: d.jobs, at: Date.now() });
-  });
-  es.addEventListener('fail', ev => {
-    const d = JSON.parse(ev.data); es.close(); es = null;
-    log.classList.add('done'); $('#goBtn').disabled = false;
-    $('#agentTitle').textContent = 'Search stopped';
-    $('#agentSteps').append(el('li', { class: 'err' }, d.message));
-  });
-  es.onerror = () => { if (es) { es.close(); es = null; $('#goBtn').disabled = false; log.classList.add('done'); $('#agentTitle').textContent = 'Connection lost. Is the app still running?'; } };
-}
-$('#searchForm').addEventListener('submit', e => { e.preventDefault(); startSearch(); });
-
-function ring(job) {
-  return el('div', { class: 'ring ' + job.label, style: `--p:${job.score}`, title: `Match score ${job.score}/100` }, el('b', {}, job.score));
-}
-function chanceLabel(l) { return { High: 'High chance', Medium: 'Medium chance', Low: 'Low chance' }[l] || l; }
-
-function jobCard(job) {
-  const tags = el('div', { class: 'tags' },
-    (job.matched || []).slice(0, 6).map(m => el('span', { class: 'tag' }, '✓ ' + m)),
-    (job.gaps || []).slice(0, 3).map(m => el('span', { class: 'tag gap' }, '+ ' + m)),
-    (job.warnings || []).map(w => el('span', { class: 'tag warn' }, '⚠ ' + w)));
+function card(job) {
+  const m = job.m;
+  const ring = m ? el('div', { class: 'ring ' + m.label }, el('b', {}, String(m.score))) : el('div', { class: 'ring none' }, el('b', {}, '–'));
+  if (m) ring.style.setProperty('--p', m.score);
+  const isSaved = Boolean(saved[job.id]);
   return el('article', { class: 'card' },
-    ring(job),
-    el('div', {},
-      el('h3', {}, job.title || '(untitled)'),
+    ring,
+    el('div', { class: 'body' },
+      el('h3', {}, job.title),
       el('div', { class: 'co' }, [job.company, job.location].filter(Boolean).join(' · ')),
       el('div', { class: 'meta' },
-        el('span', { class: 'pill ' + job.label }, chanceLabel(job.label)),
-        job.listing ? el('span', { class: 'pill neutral' }, 'Careers board') : null,
-        job.date ? el('span', { class: 'pill neutral' }, 'Posted ' + job.date) : null,
-        job.status ? el('span', { class: 'pill neutral' }, job.status) : null,
-        job.tracked ? el('span', { class: 'pill neutral' }, 'In tracker') : null,
-        el('span', { class: 'muted small' }, job.source || '')),
-      job.snippet || job.note ? el('div', { class: 'snip' }, job.snippet || job.note) : null,
-      tags),
+        m ? el('span', { class: 'pill ' + m.label }, m.label + ' match') : el('span', { class: 'pill neutral' }, 'Add your CV to see the match'),
+        job.salary ? el('span', { class: 'pill neutral' }, job.salary) : null,
+        job.remote ? el('span', { class: 'pill neutral' }, 'Remote') : null,
+        el('span', { class: 'muted small' }, [job.source, ago(job.date)].filter(Boolean).join(' · '))),
+      m ? el('div', { class: 'tags' }, (m.matched || []).slice(0, 5).map(s => el('span', { class: 'tag' }, s)), (m.warnings || []).slice(0, 2).map(w => el('span', { class: 'tag warn' }, w))) : null,
+      job.snippet ? el('div', { class: 'snip' }, job.snippet.replace(/\s+/g, ' ').slice(0, 260)) : null),
     el('div', { class: 'actions' },
-      el('button', { class: 'btn primary', onclick: () => openTailor(job) }, 'Tailor CV & letter'),
-      el('a', { class: 'btn', href: safeUrl(job.url), target: '_blank', rel: 'noopener noreferrer' }, 'Open careers page')));
+      el('button', { class: 'btn primary', type: 'button', onclick: () => openTailor(job) }, 'Tailor my CV'),
+      el('a', { class: 'btn', href: job.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open job ↗'),
+      el('button', { class: 'btn ghost', type: 'button', 'aria-pressed': isSaved, onclick: () => toggleSave(job) }, isSaved ? '★ Saved' : '☆ Save')));
 }
 
-function renderCards() {
-  const f = $('#filter').value.toLowerCase();
-  const rows = results.filter(j => (!chance || j.label === chance) && (!f || [j.title, j.company, j.snippet, j.note, j.location].join(' ').toLowerCase().includes(f)));
-  const counts = { High: 0, Medium: 0, Low: 0 }; results.forEach(j => counts[j.label]++);
-  $('#resCount').textContent = `${rows.length} jobs`;
-  $('#resNote').textContent = (resultMode === 'saved' ? 'Saved list from 23 Nov 2026 · ' : '') + `${counts.High} high · ${counts.Medium} medium · ${counts.Low} low chance`;
-  const box = $('#cards');
-  box.replaceChildren(...(rows.length ? rows.map(jobCard) : [el('div', { class: 'empty' }, results.length ? 'No jobs match this filter.' : 'No results yet. Try a quick search above.')]));
+function render() {
+  const base = view.savedOnly ? Object.values(saved).map(j => ({ ...j, m: score(j) })) : [...jobs.values()];
+  const t = view.text.toLowerCase();
+  const list = base.filter(j => (!view.chance || (j.m && j.m.label === view.chance)) && (!t || `${j.title} ${j.company} ${j.location}`.toLowerCase().includes(t)))
+    .sort((a, b) => (b.m ? b.m.score : 0) - (a.m ? a.m.score : 0) || String(b.date).localeCompare(String(a.date)));
+  $('#resHead').hidden = !jobs.size && !view.savedOnly && !searching;
+  $('#resCount').textContent = searching && !jobs.size ? 'Searching…' : `${list.length} job${list.length === 1 ? '' : 's'}`;
+  $('#savedN').textContent = Object.keys(saved).length;
+  const cards = $('#cards');
+  if (!list.length) {
+    cards.replaceChildren(searching ? '' : el('div', { class: 'empty' }, view.savedOnly ? 'Nothing saved yet.' : jobs.size ? 'No jobs match that filter.' : 'No jobs found. Try a broader role, "Any" date, or a different place.'));
+    return;
+  }
+  cards.replaceChildren(...list.slice(0, 150).map(card));
 }
 
-$('#csvBtn').addEventListener('click', () => {
-  const cols = ['score', 'label', 'company', 'title', 'location', 'date', 'url', 'source', 'snippet'];
-  const esc = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
-  const csv = [cols.join(','), ...results.map(j => cols.map(c => esc(j[c])).join(','))].join('\r\n');
-  const a = el('a', { href: URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv' })), download: 'jobs.csv' });
-  document.body.append(a); a.click(); a.remove();
-});
+function toggleSave(job) {
+  if (saved[job.id]) delete saved[job.id];
+  else if (Object.keys(saved).length >= 100) return toast('You can save up to 100 jobs.');
+  else { const { m, ...plain } = job; saved[job.id] = plain; }
+  store.set('saved', saved); render();
+}
 
-async function loadSeed() {
+async function search(q) {
+  q = String(q ?? $('#q').value).trim();
+  if (!q) return $('#q').focus();
+  prefs = { ...prefs, q, location: $('#loc').value.trim() || 'UK', remote: $('#remote').checked };
+  store.set('prefs', prefs);
+  if (searching) searching.abort();
+  const ac = searching = new AbortController();
+  jobs = new Map(); lastQuery = q; view.savedOnly = false; $('#savedBtn').setAttribute('aria-pressed', 'false');
+  const state = new Map((status.sources || []).map(n => [n, { s: 'pending' }]));
+  drawSources(state);
+  $('#resNote').textContent = '';
+  $('#goBtn').disabled = true;
+  render();
+  const t0 = performance.now();
   try {
-    const d = await api('/api/seed');
-    results = d.jobs; resultMode = 'saved'; renderCards();
-  } catch (e) { toast(e.message); }
+    await sse('/api/search?' + new URLSearchParams({ q, location: prefs.location, remote: prefs.remote ? '1' : '0', posted: prefs.posted }), {
+      signal: ac.signal,
+      on(ev, d) {
+        if (ev === 'source') {
+          state.set(d.name, d.error ? { s: 'err', error: d.error } : { s: 'ok', n: d.jobs.length });
+          drawSources(state);
+          for (const j of d.jobs) { j.m = score(j); jobs.set(j.id, j); }
+          schedule();
+        } else if (ev === 'done') $('#resNote').textContent = `in ${((performance.now() - t0) / 1000).toFixed(1)} s` + (profile ? ', best match first' : '');
+        else if (ev === 'fail') throw new Error(d.message);
+      },
+    });
+  } catch (e) { if (e.name !== 'AbortError') toast(e.message); }
+  finally { if (searching === ac) { searching = null; $('#goBtn').disabled = false; render(); } }
 }
 
-/* ---------- tailor sheet ---------- */
-function closeSheet() { $('#sheetBg').hidden = true; }
-$('#sheetClose').addEventListener('click', closeSheet);
-$('#sheetBg').addEventListener('click', e => { if (e.target.id === 'sheetBg') closeSheet(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+// ---------- tailor sheet ----------
+function inline(text) {
+  const frag = document.createDocumentFragment();
+  for (const part of text.split(/(\*\*[^*]+\*\*|\*[^*]+\*|_[^_]+_)/)) {
+    if (!part) continue;
+    if (/^\*\*[^*]+\*\*$/.test(part)) frag.append(el('strong', {}, part.slice(2, -2)));
+    else if (/^(\*[^*]+\*|_[^_]+_)$/.test(part)) frag.append(el('em', {}, part.slice(1, -1)));
+    else frag.append(part);
+  }
+  return frag;
+}
+function mdToDom(md) {
+  const root = document.createElement('div');
+  let ul = null, m;
+  for (const raw of md.split('\n')) {
+    const line = raw.trimEnd();
+    if ((m = /^(#{1,3})\s+(.*)$/.exec(line))) { ul = null; root.append(el('h' + m[1].length, {}, inline(m[2]))); }
+    else if ((m = /^\s*[-*•]\s+(.*)$/.exec(line))) { if (!ul) { ul = el('ul'); root.append(ul); } ul.append(el('li', {}, inline(m[1]))); }
+    else if (!line.trim()) ul = null;
+    else { ul = null; root.append(el('p', {}, inline(line))); }
+  }
+  return root;
+}
+
+function paint(s) {
+  if (sheet !== s) return;
+  $('#docCv').replaceChildren(mdToDom(s.cv));
+  $('#docLetter').textContent = s.letter;
+}
+function setTab(name) {
+  for (const b of document.querySelectorAll('.tabs button')) b.classList.toggle('on', b.dataset.tab === name);
+  $('#paneCv').hidden = name !== 'cv';
+  $('#paneLetter').hidden = name !== 'letter';
+}
+const activeTab = () => ($('#paneCv').hidden ? 'letter' : 'cv');
 
 function openTailor(job) {
-  const company = el('input', { value: job.company || '' });
-  const title = el('input', { value: job.title || '' });
-  const go = el('button', { class: 'btn primary lg', style: 'width:100%' }, 'Generate tailored CV & cover letter');
-  const body = $('#sheetBody');
-  body.replaceChildren(
-    el('p', { class: 'muted' }, 'Check the company and job title (they come from Google), then generate. The agent reads the full job page via Apify, re-rates your chance and reorders your real CV content for this job.'),
-    el('label', {}, 'Company', company), el('label', {}, 'Job title', title), go);
-  $('#sheetBg').hidden = false; title.focus();
-  go.addEventListener('click', async () => {
-    go.disabled = true; go.replaceChildren(el('span', { class: 'spinner' }), ' Reading job page & tailoring… (up to 1 min)');
-    try {
-      const app = await api('/api/tailor', { method: 'POST', body: JSON.stringify({ job: { ...job, company: company.value.trim(), title: title.value.trim() } }) });
-      renderTailored(app, job);
-      job.tracked = true; job.score = app.score; job.label = app.label; job.matched = app.matched; job.gaps = app.gaps; job.warnings = app.warnings;
-      renderCards(); loadStatus();
-    } catch (e) {
-      go.disabled = false; go.textContent = 'Try again'; toast(e.message);
-    }
+  if (!profile) { toast('Add your CV first.'); $('#cvCard').scrollIntoView({ behavior: 'smooth' }); return; }
+  if (!status.ai) return toast('Tailoring is switched off on this server (no AI key).');
+  if (sheet) sheet.ac.abort();
+  const cached = tailored.get(job.id);
+  const s = sheet = { ac: new AbortController(), job, cv: cached ? cached.cv : '', letter: cached ? cached.letter : '' };
+  $('#sheetTitle').textContent = job.title;
+  $('#sheetSub').textContent = [job.company, job.location].filter(Boolean).join(' · ');
+  $('#applyBtn').href = job.url;
+  setTab('cv'); $('#sheetBg').hidden = false; paint(s);
+  const say = (msg, busy) => { if (sheet === s) $('#sheetStatus').replaceChildren(busy ? el('span', { class: 'spinner' }) : '', ' ' + msg); };
+  if (cached) return say('Ready. Check every line before you send it.');
+  say('Writing your tailored CV and cover letter…', true);
+  let raf = 0;
+  const { title, company, location, snippet, url, ref } = job;
+  sse('/api/tailor', {
+    method: 'POST', signal: s.ac.signal, body: { profile, job: { title, company, location, snippet, url, ref } },
+    on(ev, d) {
+      if (ev === 'cv') s.cv += d.t;
+      else if (ev === 'letter') s.letter += d.t;
+      else if (ev === 'fail') throw new Error(d.message);
+      if (ev !== 'done' && !raf) raf = requestAnimationFrame(() => { raf = 0; paint(s); });
+    },
+  }).then(() => { tailored.set(job.id, { cv: s.cv, letter: s.letter }); paint(s); say('Ready. Check every line before you send it.'); })
+    .catch(e => { if (e.name !== 'AbortError') say(e.message); });
+}
+
+function closeSheet() { if (sheet) sheet.ac.abort(); sheet = null; $('#sheetBg').hidden = true; }
+
+// ---------- wiring ----------
+function seg(root, onPick) {
+  root.addEventListener('click', e => {
+    const b = e.target.closest('button[data-v]');
+    if (!b) return;
+    root.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+    onPick(b.dataset.v);
   });
 }
+function init() {
+  $('#q').value = prefs.q || ''; $('#loc').value = prefs.location; $('#remote').checked = prefs.remote;
+  $('#posted').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === prefs.posted));
+  $('#searchForm').addEventListener('submit', e => { e.preventDefault(); search(); });
+  seg($('#posted'), v => { prefs.posted = v; store.set('prefs', prefs); if (jobs.size) search(); });
+  seg($('#chance'), v => { view.chance = v; render(); });
+  $('#filter').addEventListener('input', e => { view.text = e.target.value.trim(); render(); });
+  $('#savedBtn').addEventListener('click', e => { view.savedOnly = !view.savedOnly; e.currentTarget.setAttribute('aria-pressed', String(view.savedOnly)); $('#resHead').hidden = false; render(); });
 
-function docBox(name, pdf, html) {
-  return el('div', { class: 'doc' },
-    el('strong', {}, name),
-    pdf ? el('a', { class: 'btn primary', href: withPin(pdf), target: '_blank', rel: 'noopener' }, 'Open PDF') : null,
-    el('a', { class: 'btn', href: withPin(html), target: '_blank', rel: 'noopener' }, pdf ? 'View / print HTML' : 'Open (Save as PDF)'));
-}
+  $('#cvFile').addEventListener('change', e => { sendFile(e.target.files[0]); e.target.value = ''; });
+  $('#cvPasteBtn').addEventListener('click', () => { const text = $('#cvText').value.trim(); if (text) sendCv({ text }); else setCvStatus('Paste your CV text first.', true); });
+  const drop = $('#drop');
+  for (const ev of ['dragenter', 'dragover']) drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); });
+  for (const ev of ['dragleave', 'drop']) drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); });
+  drop.addEventListener('drop', e => sendFile(e.dataTransfer.files[0]));
+  $('#cvReplace').addEventListener('click', () => { $('#cvEmpty').hidden = false; $('#cvReady').hidden = true; });
+  $('#cvRemove').addEventListener('click', () => { if (confirm('Remove your CV from this browser?')) { profile = null; store.del('profile'); renderCv(); rescore(); } });
 
-function renderTailored(app, job) {
-  const body = $('#sheetBody');
-  body.replaceChildren(
-    el('div', { style: 'display:flex;gap:14px;align-items:center' }, ring(app),
-      el('div', {}, el('div', { class: 'big' }, chanceLabel(app.label)),
-        el('div', { class: 'muted small' }, app.confidence === 'full' ? 'Rated from the full job description' : 'Rated from the search snippet (job page could not be read)'))),
-    el('div', { class: 'tags' },
-      (app.matched || []).map(m => el('span', { class: 'tag' }, '✓ ' + m)),
-      (app.gaps || []).map(m => el('span', { class: 'tag gap' }, '+ ' + m)),
-      (app.warnings || []).map(w => el('span', { class: 'tag warn' }, '⚠ ' + w))),
-    el('div', { class: 'docs' }, docBox('Tailored CV', app.files.cvPdf, app.files.cvHtml), docBox('Cover letter', app.files.coverPdf, app.files.coverHtml)),
-    el('p', { class: 'muted small' }, 'Read both documents before sending. Then apply on the careers page and mark it as applied.'),
-    el('div', { class: 'row-actions' },
-      el('a', { class: 'btn primary', href: safeUrl(app.url), target: '_blank', rel: 'noopener noreferrer' }, 'Apply on careers page'),
-      el('button', { class: 'btn', onclick: async () => { await api('/api/applications/' + app.id, { method: 'PATCH', body: JSON.stringify({ status: 'Applied' }) }); toast('Marked as applied'); closeSheet(); loadStatus(); } }, 'Mark as applied')));
-}
+  $('#sheetClose').addEventListener('click', closeSheet);
+  $('#sheetBg').addEventListener('click', e => { if (e.target.id === 'sheetBg') closeSheet(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && sheet) closeSheet(); });
+  $('.tabs').addEventListener('click', e => { const b = e.target.closest('button[data-tab]'); if (b) setTab(b.dataset.tab); });
+  $('#printBtn').addEventListener('click', () => window.print());
+  $('#copyBtn').addEventListener('click', async () => {
+    if (!sheet) return;
+    try { await navigator.clipboard.writeText(activeTab() === 'cv' ? sheet.cv : sheet.letter); toast('Copied'); } catch { toast('Could not copy: select the text and copy it.'); }
+  });
 
-/* ---------- tracker ---------- */
-const STATUSES = ['Ready to apply', 'Applied', 'Interview', 'Offer', 'Rejected', 'Skipped'];
-let tFilterStatus = '';
-$('#statusFilter').append(...['All', ...STATUSES].map(s => el('button', { 'data-v': s === 'All' ? '' : s, class: s === 'All' ? 'on' : '', onclick: () => { tFilterStatus = s === 'All' ? '' : s; setSeg('#statusFilter', tFilterStatus); renderTracker(); } }, s)));
-$('#tFilter').addEventListener('input', () => renderTracker());
-let apps = [];
-async function loadTracker() {
-  try { apps = (await api('/api/applications')).applications; renderTracker(); } catch (e) { toast(e.message); }
+  renderCv(); render();
+  fetch('/api/status').then(r => r.json()).then(s => { status = s; if (!s.ai) setCvStatus('Heads up: the server has no AI key, so CV upload and tailoring are off. Job search still works.', true); }).catch(() => {});
 }
-function renderTracker() {
-  const counts = {}; apps.forEach(a => counts[a.status] = (counts[a.status] || 0) + 1);
-  $('#stats').replaceChildren(...['Ready to apply', 'Applied', 'Interview', 'Offer'].map(s => el('div', { class: 'stat' }, el('b', {}, counts[s] || 0), el('span', {}, s))));
-  const f = $('#tFilter').value.toLowerCase();
-  const rows = apps.filter(a => (!tFilterStatus || a.status === tFilterStatus) && (!f || [a.title, a.company].join(' ').toLowerCase().includes(f)));
-  $('#tCards').replaceChildren(...(rows.length ? rows.map(trackerCard) : [el('div', { class: 'empty' }, apps.length ? 'Nothing here with this filter.' : 'No applications yet. Tailor a job from Search, or run the Daily 50.')]));
-}
-function trackerCard(a) {
-  const sel = el('select', { class: 'status-sel', 'aria-label': 'Status', onchange: async e => {
-    try { const u = await api('/api/applications/' + a.id, { method: 'PATCH', body: JSON.stringify({ status: e.target.value }) }); Object.assign(a, u); renderTracker(); loadStatus(); toast('Status: ' + u.status); }
-    catch (err) { toast(err.message); }
-  } }, STATUSES.map(s => el('option', { selected: s === a.status }, s)));
-  return el('article', { class: 'card' }, ring(a),
-    el('div', {},
-      el('h3', {}, a.title), el('div', { class: 'co' }, a.company),
-      el('div', { class: 'meta' }, el('span', { class: 'pill ' + a.label }, chanceLabel(a.label)), sel,
-        el('span', { class: 'muted small' }, 'Prepared ' + new Date(a.tailoredAt || a.foundAt).toLocaleDateString('en-GB'))),
-      el('div', { class: 'tags' }, (a.gaps || []).slice(0, 3).map(m => el('span', { class: 'tag gap' }, '+ ' + m)), (a.warnings || []).map(w => el('span', { class: 'tag warn' }, '⚠ ' + w)))),
-    el('div', { class: 'actions' },
-      el('a', { class: 'btn primary', href: safeUrl(a.url), target: '_blank', rel: 'noopener noreferrer' }, 'Apply'),
-      el('a', { class: 'btn', href: withPin(a.files.cvPdf || a.files.cvHtml), target: '_blank', rel: 'noopener' }, 'CV'),
-      el('a', { class: 'btn', href: withPin(a.files.coverPdf || a.files.coverHtml), target: '_blank', rel: 'noopener' }, 'Cover letter')));
-}
+init();
 
-/* ---------- daily 50 ---------- */
-async function loadSettings() {
-  try {
-    const s = await api('/api/settings');
-    const f = $('#settingsForm');
-    f.queries.value = s.queries.join('\n'); f.location.value = s.location; f.posted.value = s.posted;
-    f.dailyTarget.value = s.dailyTarget; f.minLabel.value = s.minLabel; f.autoRun.checked = s.autoRun; f.runHour.value = s.runHour;
-    $('#dailySub').textContent = `${s.queries.length} searches · ${s.location} · up to ${s.dailyTarget} jobs · ${s.autoRun ? 'auto-runs daily at ' + s.runHour + ':00' : 'manual'}${s.lastRunDate ? ' · last run ' + s.lastRunDate : ''}`;
-  } catch (e) { toast(e.message); }
-}
-$('#settingsForm').addEventListener('submit', async e => {
-  e.preventDefault();
-  const f = e.target;
-  try {
-    await api('/api/settings', { method: 'PUT', body: JSON.stringify({
-      queries: f.queries.value.split('\n'), location: f.location.value, posted: f.posted.value,
-      dailyTarget: Number(f.dailyTarget.value), minLabel: f.minLabel.value, autoRun: f.autoRun.checked, runHour: Number(f.runHour.value),
-    }) });
-    toast('Settings saved'); loadSettings();
-  } catch (err) { toast(err.message); }
-});
-$('#runBtn').addEventListener('click', async () => {
-  try { await api('/api/daily/run', { method: 'POST' }); toast('Daily run started'); $('#dailyLogBox').open = true; pollDaily(); }
-  catch (e) { toast(e.message); }
-});
-let pollTimer;
-async function pollDaily() {
-  clearTimeout(pollTimer);
-  try {
-    const s = await api('/api/daily/status');
-    const pct = s.phase === 'searching' ? 8 : s.total ? Math.round(8 + (s.done / s.total) * 92) : s.phase === 'done' ? 100 : 0;
-    $('#dailyBar').style.width = pct + '%';
-    $('#dailyHead').textContent = s.running ? (s.phase === 'searching' ? 'Searching careers sites…' : `Tailoring ${s.done}/${s.total}…`) : s.phase === 'done' ? 'Today\'s packs are ready' : s.phase === 'error' ? 'Run stopped' : 'Ready';
-    $('#runBtn').disabled = s.running;
-    $('#dailyLog').replaceChildren(...s.log.map(l => el('li', {}, `${new Date(l.t).toLocaleTimeString('en-GB')} ${l.msg}`)));
-    const sum = s.summary;
-    $('#dailySummary').replaceChildren(...(sum ? [['Prepared', sum.prepared], ['High chance', sum.high], ['Medium', sum.medium], ['Low', sum.low]].map(([k, v]) => el('div', { class: 'stat' }, el('b', {}, v), el('span', {}, k))) : []));
-    if (s.running) pollTimer = setTimeout(pollDaily, 2000);
-    else if (s.phase === 'done') loadStatus();
-  } catch (e) { toast(e.message); }
-}
-
-/* ---------- profile ---------- */
-async function loadProfile() {
-  try {
-    const p = await api('/api/profile');
-    $('#profileJson').value = JSON.stringify(p, null, 2);
-    $('#profileView').replaceChildren(el('div', { class: 'pv' },
-      el('h2', {}, p.name), el('div', { class: 'muted' }, [p.contact?.location, p.contact?.email].filter(Boolean).join(' · ')),
-      el('h3', {}, 'Skills the agent matches'), el('div', { class: 'tags' }, p.keywords.map(k => el('span', { class: 'tag' }, k.label))),
-      el('h3', {}, 'Skills flagged as gaps'), el('div', { class: 'tags' }, (p.gapKeywords || []).map(k => el('span', { class: 'tag gap' }, k.label))),
-      el('h3', {}, 'Projects (reordered per job)'), el('ul', {}, p.projects.map(x => el('li', {}, x.title)))));
-  } catch (e) { toast(e.message); }
-}
-$('#saveProfile').addEventListener('click', async () => {
-  let data;
-  try { data = JSON.parse($('#profileJson').value); } catch { return toast('That is not valid JSON. Check commas and quotes.'); }
-  try { await api('/api/profile', { method: 'PUT', body: JSON.stringify(data) }); toast('Profile saved'); loadProfile(); loadStatus(); } catch (e) { toast(e.message); }
-});
-
-/* ---------- start ---------- */
-loadStatus();
-const last = ls.get('lastResults', null);
-if (last && Date.now() - last.at < 864e5 && Array.isArray(last.jobs)) { results = last.jobs; resultMode = 'live'; $('#q').value = last.q; renderCards(); }
-else loadSeed();
-show(ls.get('view', 'agent'));
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
