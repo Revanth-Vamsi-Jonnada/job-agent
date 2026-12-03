@@ -1,14 +1,13 @@
 {
   "name": "job-agent",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
-  "description": "AI-style job search agent: company careers pages only, chance rating, tailored CV + cover letter, daily 50.",
+  "description": "Upload a CV, find UK and remote jobs that fit it, and get a tailored CV and cover letter in seconds.",
   "main": "server.js",
   "engines": { "node": ">=18" },
   "scripts": {
     "start": "node server.js",
     "start:phone": "node server.js --phone",
-    "upload-profile": "node scripts/upload-profile.js",
     "test": "node --test test/unit.test.js test/integration.test.js"
   }
 }

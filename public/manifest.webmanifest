@@ -1,7 +1,7 @@
 {
   "name": "Job Agent",
   "short_name": "Job Agent",
-  "description": "Finds jobs on company careers pages, rates your chances and tailors your CV and cover letter.",
+  "description": "Upload your CV, find UK and remote jobs that fit it, and get a tailored CV and cover letter in seconds.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
